@@ -1,0 +1,791 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>OSMOSIS_WGSL_CORE_V1</title>
+    <style>
+        body, html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #0b0f19; font-family: 'Courier New', monospace; }
+        canvas { display: block; width: 100%; height: 100%; }
+        #ui-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+        #stats { position: absolute; top: 10px; right: 10px; color: #00ffcc; text-align: right; font-size: 12px; text-shadow: 0 0 2px #000; }
+        #minimap { position: absolute; bottom: 10px; right: 10px; width: 150px; height: 150px; border: 1px solid #333; background: rgba(0,0,0,0.5); opacity: 0.8; }
+        .hud-text { color: white; font-weight: bold; }
+    </style>
+</head>
+<body>
+    <canvas id="gfx"></canvas>
+    <div id="ui-layer">
+        <div id="stats">
+            VERTEX LUDUS ENGINE<br>
+            <span id="fps">0</span> FPS<br>
+            ENTITIES: <span id="count">0</span><br>
+            MASS: <span id="mass-disp">0</span>
+        </div>
+        <canvas id="minimap"></canvas>
+    </div>
+
+<script type="module">
+// =================================================================================
+// 1. CONFIGURAÇÃO & CONSTANTES FÍSICAS
+// =================================================================================
+const CONFIG = {
+    MAX_ENTITIES: 6000,
+    MAP_SIZE: 4000,
+    VIEW_SCALE: 1.0,
+    BG_COLOR: { r: 0.05, g: 0.07, b: 0.12, a: 1.0 },
+    DT_FIXED: 1/60,
+    FRICTION: 0.9,
+    PLAYER_START_MASS: 200,
+    FOOD_MASS: 10,
+    BOT_COUNT: 50,
+    FOOD_COUNT: 2000,
+    TYPE_FOOD: 0,
+    TYPE_PLAYER: 1,
+    TYPE_BOT: 2,
+    TYPE_EJECTED: 3
+};
+
+// Estrutura ECS em Arrays Tipados (SoA - Structure of Arrays)
+class EntityManager {
+    constructor(capacity) {
+        this.capacity = capacity;
+        this.count = 0;
+        this.active = new Uint8Array(capacity);
+        this.pos = new Float32Array(capacity * 2); // x, y
+        this.vel = new Float32Array(capacity * 2); // vx, vy
+        this.data = new Float32Array(capacity * 4); // radius, mass, type, id
+        this.color = new Float32Array(capacity * 4); // r, g, b, a
+        this.freeIds = [];
+    }
+
+    add(type, x, y, mass, r, g, b) {
+        let idx = -1;
+        if (this.freeIds.length > 0) idx = this.freeIds.pop();
+        else if (this.count < this.capacity) idx = this.count++;
+        
+        if (idx === -1) return -1;
+
+        this.active[idx] = 1;
+        this.pos[idx*2] = x; this.pos[idx*2+1] = y;
+        this.vel[idx*2] = 0; this.vel[idx*2+1] = 0;
+        
+        // Radius calculation: Area = Mass * Constant -> R = sqrt(Mass) * Scale
+        const radius = Math.sqrt(mass) * 2.0; 
+        
+        this.data[idx*4] = radius;     // Radius
+        this.data[idx*4+1] = mass;     // Mass
+        this.data[idx*4+2] = type;     // Type
+        this.data[idx*4+3] = Math.random(); // Random seed for shader wobble phase
+
+        this.color[idx*4] = r; this.color[idx*4+1] = g; this.color[idx*4+2] = b; this.color[idx*4+3] = 1.0;
+        return idx;
+    }
+
+    remove(idx) {
+        if (this.active[idx] === 0) return;
+        this.active[idx] = 0;
+        this.freeIds.push(idx);
+    }
+}
+
+const entities = new EntityManager(CONFIG.MAX_ENTITIES);
+
+// =================================================================================
+// 2. SISTEMA DE COLISÃO (QUADTREE OTIMIZADA)
+// =================================================================================
+class Quadtree {
+    constructor(x, y, w, h, capacity) {
+        this.bounds = { x, y, w, h };
+        this.capacity = capacity;
+        this.points = [];
+        this.divided = false;
+    }
+
+    clear() {
+        this.points = [];
+        this.divided = false;
+        this.nw = null; this.ne = null; this.sw = null; this.se = null;
+    }
+
+    insert(idx, x, y, r) {
+        if (!this.contains(x, y, r)) return false;
+
+        if (this.points.length < this.capacity && !this.divided) {
+            this.points.push({ idx, x, y, r });
+            return true;
+        }
+
+        if (!this.divided) this.subdivide();
+
+        if (this.nw.insert(idx, x, y, r)) return true;
+        if (this.ne.insert(idx, x, y, r)) return true;
+        if (this.sw.insert(idx, x, y, r)) return true;
+        if (this.se.insert(idx, x, y, r)) return true;
+        
+        // Se não couber nos filhos (está na borda), mantém no pai (simplificação)
+        this.points.push({ idx, x, y, r }); 
+        return true;
+    }
+
+    subdivide() {
+        const x = this.bounds.x, y = this.bounds.y, w = this.bounds.w / 2, h = this.bounds.h / 2;
+        this.nw = new Quadtree(x, y, w, h, this.capacity);
+        this.ne = new Quadtree(x + w, y, w, h, this.capacity);
+        this.sw = new Quadtree(x, y + h, w, h, this.capacity);
+        this.se = new Quadtree(x + w, y + h, w, h, this.capacity);
+        this.divided = true;
+    }
+
+    contains(x, y, r) {
+        return (x - r >= this.bounds.x && x + r <= this.bounds.x + this.bounds.w &&
+                y - r >= this.bounds.y && y + r <= this.bounds.y + this.bounds.h);
+    }
+
+    query(range, found) {
+        if (!this.intersects(range)) return;
+
+        for (let p of this.points) {
+            if (range.contains(p.x, p.y)) found.push(p.idx);
+        }
+
+        if (this.divided) {
+            this.nw.query(range, found);
+            this.ne.query(range, found);
+            this.sw.query(range, found);
+            this.se.query(range, found);
+        }
+    }
+
+    intersects(range) {
+        return !(range.x > this.bounds.x + this.bounds.w ||
+                 range.x + range.w < this.bounds.x ||
+                 range.y > this.bounds.y + this.bounds.h ||
+                 range.y + range.h < this.bounds.y);
+    }
+}
+
+// =================================================================================
+// 3. WEBGPU RENDERING PIPELINE (WGSL)
+// =================================================================================
+const SHADER_CODE = `
+struct Uniforms {
+    screen: vec2<f32>,
+    camera: vec2<f32>,
+    zoom: f32,
+    time: f32,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+
+struct VertexInput {
+    @builtin(vertex_index) vertexIndex : u32,
+    @location(0) i_pos: vec2<f32>,   // Instance Position
+    @location(1) i_vel: vec2<f32>,   // Instance Velocity
+    @location(2) i_data: vec4<f32>,  // Radius, Mass, Type, ID
+    @location(3) i_color: vec4<f32>, // Color
+};
+
+struct VertexOutput {
+    @builtin(position) position : vec4<f32>,
+    @location(0) uv : vec2<f32>,
+    @location(1) color : vec4<f32>,
+    @location(2) radius : f32,
+    @location(3) velocity : vec2<f32>,
+};
+
+@vertex
+fn vs_main(input: VertexInput) -> VertexOutput {
+    var output : VertexOutput;
+    
+    // Quad creation (Triangle Strip logic)
+    var pos = vec2<f32>(0.0, 0.0);
+    if (input.vertexIndex == 0u) { pos = vec2<f32>(-1.0, -1.0); }
+    else if (input.vertexIndex == 1u) { pos = vec2<f32>(1.0, -1.0); }
+    else if (input.vertexIndex == 2u) { pos = vec2<f32>(-1.0, 1.0); }
+    else { pos = vec2<f32>(1.0, 1.0); }
+    
+    output.uv = pos; // SDF Coordinate space (-1 to 1)
+
+    // Wobble Effect (Vertex Deformation based on Velocity)
+    let velLen = length(input.i_vel);
+    var deform = pos;
+    if (velLen > 0.1 && input.i_data.z > 0.5) { // Only animate moving non-food
+        let angle = atan2(input.i_vel.y, input.i_vel.x);
+        let c = cos(-angle);
+        let s = sin(-angle);
+        let rot = mat2x2<f32>(c, -s, s, c);
+        
+        // Rotate to velocity alignment
+        var rotated = rot * pos;
+        
+        // Stretch (Squash & Stretch)
+        let stretchFactor = 1.0 + min(velLen * 0.05, 0.3);
+        rotated.x *= stretchFactor;
+        rotated.y *= 1.0 / stretchFactor;
+        
+        // Rotate back
+        let c_inv = cos(angle);
+        let s_inv = sin(angle);
+        let rot_inv = mat2x2<f32>(c_inv, -s_inv, s_inv, c_inv);
+        deform = rot_inv * rotated;
+    }
+
+    let radius = input.i_data.x;
+    let worldPos = input.i_pos + (deform * radius);
+    
+    // Camera Transform
+    let camPos = worldPos - uniforms.camera;
+    let screenPos = (camPos * uniforms.zoom) / (uniforms.screen * 0.5);
+
+    output.position = vec4<f32>(screenPos.x, -screenPos.y, 0.0, 1.0);
+    output.color = input.i_color;
+    output.radius = radius;
+    output.velocity = input.i_vel;
+
+    return output;
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    // Circle SDF
+    let dist = length(input.uv);
+    let delta = fwidth(dist);
+    let alpha = 1.0 - smoothstep(1.0 - delta, 1.0, dist);
+
+    if (alpha < 0.01) { discard; }
+
+    // Inner Cell Details (Nucleus / Membrane)
+    var col = input.color.rgb;
+    
+    // Simple shading/gradient
+    let shade = 1.0 - (dist * 0.4);
+    col *= shade;
+
+    // Rim light
+    let rim = smoothstep(0.8, 1.0, dist);
+    col += vec3<f32>(0.2) * rim;
+
+    return vec4<f32>(col, input.color.a * alpha);
+}
+`;
+
+const GRID_SHADER = `
+struct Uniforms {
+    screen: vec2<f32>,
+    camera: vec2<f32>,
+    zoom: f32,
+    time: f32,
+};
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vIdx: u32) -> @builtin(position) vec4<f32> {
+    var pos = vec2<f32>(0.0, 0.0);
+    if (vIdx == 0u) { pos = vec2<f32>(-1.0, -1.0); }
+    else if (vIdx == 1u) { pos = vec2<f32>(1.0, -1.0); }
+    else if (vIdx == 2u) { pos = vec2<f32>(-1.0, 1.0); }
+    else { pos = vec2<f32>(1.0, 1.0); }
+    return vec4<f32>(pos, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
+    let screenUV = fragCoord.xy / uniforms.screen;
+    // Recover world space from screen space
+    let ndc = (screenUV - 0.5) * 2.0;
+    let worldPos = (ndc * (uniforms.screen * 0.5) / uniforms.zoom) + uniforms.camera;
+    
+    // Grid Logic
+    let gridSize = 50.0;
+    let grid = abs(fract(worldPos / gridSize - 0.5) - 0.5) / fwidth(worldPos / gridSize);
+    let line = min(grid.x, grid.y);
+    
+    let colorVal = 1.0 - min(line, 1.0);
+    let baseCol = vec3<f32>(0.05, 0.07, 0.12); // Background
+    let gridCol = vec3<f32>(0.15, 0.2, 0.3);
+    
+    return vec4<f32>(mix(baseCol, gridCol, colorVal * 0.5), 1.0);
+}
+`;
+
+// =================================================================================
+// 4. LÓGICA DE JOGO (ENGINE)
+// =================================================================================
+let device, context, pipeline, gridPipeline, uniformBuffer, instanceBuffer;
+let renderPassDescriptor;
+let lastTime = 0;
+let mouse = { x: 0, y: 0 };
+let keys = { w: false, space: false };
+let camera = { x: 0, y: 0, z: 1.0 };
+let playerIdx = -1;
+let qt;
+
+// Init Engine
+async function init() {
+    if (!navigator.gpu) throw new Error("WebGPU not supported");
+    const adapter = await navigator.gpu.requestAdapter();
+    device = await adapter.requestDevice();
+    const canvas = document.getElementById("gfx");
+    context = canvas.getContext("webgpu");
+
+    const presentationFormat = navigator.gpu.getPreferredCanvasFormat();
+    context.configure({ device, format: presentationFormat, alphaMode: 'premultiplied' });
+
+    // Shaders
+    const module = device.createShaderModule({ code: SHADER_CODE });
+    const gridModule = device.createShaderModule({ code: GRID_SHADER });
+
+    // Buffers
+    const uniformBufferSize = 24; // vec2 screen, vec2 cam, f32 zoom, f32 time (aligned to 16 bytes? Check padding) -> Actually 6 floats = 24 bytes, padding to 32 usually preferred.
+    uniformBuffer = device.createBuffer({
+        size: 32,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+
+    const instanceDataSize = CONFIG.MAX_ENTITIES * 12 * 4; // 12 floats per instance
+    instanceBuffer = device.createBuffer({
+        size: instanceDataSize,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST
+    });
+
+    // Pipeline Layouts
+    const bindGroupLayout = device.createBindGroupLayout({
+        entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }]
+    });
+
+    const bindGroup = device.createBindGroup({
+        layout: bindGroupLayout,
+        entries: [{ binding: 0, resource: { buffer: uniformBuffer } }]
+    });
+
+    const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] });
+
+    // Entity Pipeline
+    pipeline = device.createRenderPipeline({
+        layout: pipelineLayout,
+        vertex: {
+            module,
+            entryPoint: 'vs_main',
+            buffers: [{
+                arrayStride: 12 * 4, // 12 floats * 4 bytes
+                stepMode: 'instance',
+                attributes: [
+                    { format: 'float32x2', offset: 0, shaderLocation: 0 }, // Pos
+                    { format: 'float32x2', offset: 8, shaderLocation: 1 }, // Vel
+                    { format: 'float32x4', offset: 16, shaderLocation: 2 }, // Data
+                    { format: 'float32x4', offset: 32, shaderLocation: 3 }, // Color
+                ]
+            }]
+        },
+        fragment: {
+            module,
+            entryPoint: 'fs_main',
+            targets: [{ 
+                format: presentationFormat,
+                blend: {
+                    color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+                    alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' }
+                }
+            }]
+        },
+        primitive: { topology: 'triangle-strip' }
+    });
+
+    // Grid Pipeline
+    gridPipeline = device.createRenderPipeline({
+        layout: pipelineLayout,
+        vertex: { module: gridModule, entryPoint: 'vs_main' },
+        fragment: { module: gridModule, entryPoint: 'fs_main', targets: [{ format: presentationFormat }] },
+        primitive: { topology: 'triangle-strip' }
+    });
+
+    renderPassDescriptor = {
+        colorAttachments: [{
+            view: undefined, // Assigned per frame
+            clearValue: CONFIG.BG_COLOR,
+            loadOp: 'clear',
+            storeOp: 'store'
+        }]
+    };
+
+    spawnWorld();
+    setupInput();
+    requestAnimationFrame(loop);
+}
+
+function spawnWorld() {
+    // Player
+    playerIdx = entities.add(CONFIG.TYPE_PLAYER, 0, 0, CONFIG.PLAYER_START_MASS, 0.0, 0.8, 1.0);
+    
+    // Bots
+    for(let i=0; i<CONFIG.BOT_COUNT; i++) {
+        const x = (Math.random() - 0.5) * CONFIG.MAP_SIZE * 0.9;
+        const y = (Math.random() - 0.5) * CONFIG.MAP_SIZE * 0.9;
+        const mass = 50 + Math.random() * 100;
+        entities.add(CONFIG.TYPE_BOT, x, y, mass, 1.0, 0.2, 0.2);
+    }
+
+    // Food
+    for(let i=0; i<CONFIG.FOOD_COUNT; i++) {
+        spawnFood();
+    }
+}
+
+function spawnFood() {
+    const x = (Math.random() - 0.5) * CONFIG.MAP_SIZE;
+    const y = (Math.random() - 0.5) * CONFIG.MAP_SIZE;
+    const r = Math.random();
+    const g = Math.random();
+    const b = Math.random();
+    entities.add(CONFIG.TYPE_FOOD, x, y, CONFIG.FOOD_MASS, r, g, b);
+}
+
+function setupInput() {
+    window.addEventListener('mousemove', e => {
+        mouse.x = e.clientX - window.innerWidth / 2;
+        mouse.y = e.clientY - window.innerHeight / 2;
+    });
+    window.addEventListener('keydown', e => {
+        if (e.key === 'w') keys.w = true;
+        if (e.code === 'Space') keys.space = true;
+    });
+    window.addEventListener('resize', () => {
+        const canvas = document.getElementById("gfx");
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+    });
+}
+
+// =================================================================================
+// 5. LOOP DE SIMULAÇÃO (FÍSICA + AI + RENDER)
+// =================================================================================
+function loop(timestamp) {
+    const dt = CONFIG.DT_FIXED; // Usando fixed delta para estabilidade física
+    
+    // --- 5.1 AI & PLAYER INPUT ---
+    const pIdx = playerIdx;
+    
+    // Player Control
+    if (entities.active[pIdx]) {
+        const mass = entities.data[pIdx*4+1];
+        // Inertia formula: v = C * m^-0.44
+        const maxSpeed = 200 * Math.pow(mass, -0.44) * 5.0; 
+        
+        // Input vector
+        const len = Math.sqrt(mouse.x*mouse.x + mouse.y*mouse.y);
+        if (len > 0) {
+            entities.vel[pIdx*2] += (mouse.x / len) * maxSpeed * 0.1;
+            entities.vel[pIdx*2+1] += (mouse.y / len) * maxSpeed * 0.1;
+        }
+    }
+
+    // Bot AI (FSM)
+    for (let i = 0; i < entities.capacity; i++) {
+        if (entities.active[i] && entities.data[i*4+2] === CONFIG.TYPE_BOT) {
+            updateBot(i, dt);
+        }
+    }
+
+    // --- 5.2 PHYSICS & COLLISION ---
+    
+    // Rebuild Quadtree
+    qt = new Quadtree(-CONFIG.MAP_SIZE/2, -CONFIG.MAP_SIZE/2, CONFIG.MAP_SIZE, CONFIG.MAP_SIZE, 4);
+    for (let i = 0; i < entities.capacity; i++) {
+        if (entities.active[i]) {
+            qt.insert(i, entities.pos[i*2], entities.pos[i*2+1], entities.data[i*4]);
+        }
+    }
+
+    // Resolve Physics
+    for (let i = 0; i < entities.capacity; i++) {
+        if (!entities.active[i]) continue;
+        
+        // Decay
+        if (entities.data[i*4+2] !== CONFIG.TYPE_FOOD) {
+            entities.data[i*4+1] *= (1.0 - 0.0005 * dt); // Log decay approximation
+            entities.data[i*4] = Math.sqrt(entities.data[i*4+1]) * 2.0; // Recalc radius
+        }
+
+        // Velocity Integration
+        entities.pos[i*2] += entities.vel[i*2] * dt;
+        entities.pos[i*2+1] += entities.vel[i*2+1] * dt;
+        entities.vel[i*2] *= CONFIG.FRICTION;
+        entities.vel[i*2+1] *= CONFIG.FRICTION;
+
+        // Boundaries
+        const bound = CONFIG.MAP_SIZE / 2;
+        if (entities.pos[i*2] < -bound || entities.pos[i*2] > bound) entities.vel[i*2] *= -1;
+        if (entities.pos[i*2+1] < -bound || entities.pos[i*2+1] > bound) entities.vel[i*2+1] *= -1;
+
+        // Collision Check (Broadphase via Quadtree)
+        let radius = entities.data[i*4];
+        let candidates = [];
+        let range = { x: entities.pos[i*2] - radius*2, y: entities.pos[i*2+1] - radius*2, w: radius*4, h: radius*4, contains: (px, py) => true }; // Simplified range
+        qt.query(range, candidates);
+
+        for (let other of candidates) {
+            if (i === other) continue;
+            resolveCollision(i, other);
+        }
+    }
+
+    // Respawn Food
+    if (Math.random() < 0.1 && entities.count < CONFIG.MAX_ENTITIES) spawnFood();
+
+    // --- 5.3 RENDER PREP ---
+    updateCamera();
+    updateBuffers();
+    render(timestamp);
+    updateUI();
+
+    requestAnimationFrame(loop);
+}
+
+function updateBot(idx, dt) {
+    const r = entities.data[idx*4];
+    const m = entities.data[idx*4+1];
+    const px = entities.pos[idx*2];
+    const py = entities.pos[idx*2+1];
+    
+    // Simple state: 
+    // 1. Find nearest bigger (Fear)
+    // 2. Find nearest smaller (Hunt)
+    // 3. Else wander/food
+    
+    // NOTE: Brute force neighbor search on bots is acceptable for count=50, 
+    // but in full prod we would query the quadtree here too.
+    let targetX = 0, targetY = 0, found = false;
+    let closestDist = Infinity;
+    let state = 'FORAGE';
+
+    // Scan neighbors (Simulated perception)
+    let candidates = [];
+    let range = { x: px - 500, y: py - 500, w: 1000, h: 1000, contains: ()=>true };
+    qt.query(range, candidates);
+
+    for (let other of candidates) {
+        if (other === idx) continue;
+        const om = entities.data[other*4+1];
+        const opx = entities.pos[other*2];
+        const opy = entities.pos[other*2+1];
+        const dist = Math.sqrt((px-opx)**2 + (py-opy)**2);
+        
+        if (om > m * 1.25) {
+            // Flee
+            targetX = px - (opx - px); // Run away
+            targetY = py - (opy - py);
+            state = 'FLEE';
+            break; // Panic immediately
+        } else if (om < m * 0.75 && entities.data[other*4+2] !== CONFIG.TYPE_FOOD) {
+            // Hunt Player/Bot
+            if (dist < closestDist) {
+                targetX = opx;
+                targetY = opy;
+                closestDist = dist;
+                state = 'HUNT';
+            }
+        } else if (state === 'FORAGE' && dist < closestDist && entities.data[other*4+2] === CONFIG.TYPE_FOOD) {
+            targetX = opx;
+            targetY = opy;
+            closestDist = dist;
+        }
+    }
+
+    if (state === 'FORAGE' && closestDist === Infinity) {
+        // Drift
+        targetX = px + Math.cos(timestamp * 0.001 + idx) * 100;
+        targetY = py + Math.sin(timestamp * 0.001 + idx) * 100;
+    }
+
+    // Apply force
+    const dx = targetX - px;
+    const dy = targetY - py;
+    const dLen = Math.sqrt(dx*dx + dy*dy);
+    if (dLen > 0) {
+        const speed = 150 * Math.pow(m, -0.44) * 5.0;
+        entities.vel[idx*2] += (dx/dLen) * speed * 0.1;
+        entities.vel[idx*2+1] += (dy/dLen) * speed * 0.1;
+    }
+}
+
+function resolveCollision(a, b) {
+    if (!entities.active[a] || !entities.active[b]) return;
+    
+    const dx = entities.pos[a*2] - entities.pos[b*2];
+    const dy = entities.pos[a*2+1] - entities.pos[b*2+1];
+    const dist = Math.sqrt(dx*dx + dy*dy);
+    
+    const rA = entities.data[a*4];
+    const rB = entities.data[b*4];
+    
+    if (dist < rA + rB) { // Overlap
+        // Check consumption
+        const mA = entities.data[a*4+1];
+        const mB = entities.data[b*4+1];
+        
+        // Rule: Must be 20% larger to eat
+        if (mA > mB * 1.2 && dist < rA - rB * 0.5) {
+            // A eats B
+            const newMass = mA + mB; // Conservation of mass (radius derived later)
+            entities.data[a*4+1] = newMass;
+            entities.data[a*4] = Math.sqrt(newMass) * 2.0; // Update radius
+            entities.remove(b);
+        } else if (mB > mA * 1.2 && dist < rB - rA * 0.5) {
+            // B eats A
+            const newMass = mB + mA;
+            entities.data[b*4+1] = newMass;
+            entities.data[b*4] = Math.sqrt(newMass) * 2.0;
+            entities.remove(a);
+        } else {
+            // Elastic collision (Push apart)
+            // Simplification: just separate
+            const overlap = (rA + rB - dist) * 0.5;
+            const nx = dx / dist;
+            const ny = dy / dist;
+            if (dist > 0) {
+                entities.pos[a*2] += nx * overlap * 0.1;
+                entities.pos[a*2+1] += ny * overlap * 0.1;
+                entities.pos[b*2] -= nx * overlap * 0.1;
+                entities.pos[b*2+1] -= ny * overlap * 0.1;
+            }
+        }
+    }
+}
+
+function updateCamera() {
+    if (entities.active[playerIdx]) {
+        // Smooth lerp camera to player
+        const tx = entities.pos[playerIdx*2];
+        const ty = entities.pos[playerIdx*2+1];
+        camera.x += (tx - camera.x) * 0.1;
+        camera.y += (ty - camera.y) * 0.1;
+        
+        // Zoom based on mass
+        const r = entities.data[playerIdx*4];
+        const targetZoom = 50.0 / Math.max(r, 50.0);
+        camera.z += (targetZoom - camera.z) * 0.05;
+    }
+}
+
+function updateBuffers() {
+    // 1. Uniforms
+    const canvas = document.getElementById("gfx");
+    const uArr = new Float32Array([
+        canvas.width, canvas.height, 
+        camera.x, camera.y, 
+        camera.z, performance.now() * 0.001,
+        0.0, 0.0 // Padding
+    ]);
+    device.queue.writeBuffer(uniformBuffer, 0, uArr);
+
+    // 2. Instances
+    // Flatten active entities into a tightly packed array for GPU
+    // Structure: [PosX, PosY, VelX, VelY, Rad, Mass, Type, ID, R, G, B, A]
+    const renderData = new Float32Array(CONFIG.MAX_ENTITIES * 12);
+    let count = 0;
+    
+    for(let i=0; i<entities.capacity; i++) {
+        if(entities.active[i]) {
+            const base = count * 12;
+            renderData[base] = entities.pos[i*2];
+            renderData[base+1] = entities.pos[i*2+1];
+            renderData[base+2] = entities.vel[i*2];
+            renderData[base+3] = entities.vel[i*2+1];
+            renderData[base+4] = entities.data[i*4];
+            renderData[base+5] = entities.data[i*4+1];
+            renderData[base+6] = entities.data[i*4+2];
+            renderData[base+7] = entities.data[i*4+3];
+            renderData[base+8] = entities.color[i*4];
+            renderData[base+9] = entities.color[i*4+1];
+            renderData[base+10] = entities.color[i*4+2];
+            renderData[base+11] = entities.color[i*4+3];
+            count++;
+        }
+    }
+    
+    device.queue.writeBuffer(instanceBuffer, 0, renderData, 0, count * 12);
+    return count;
+}
+
+function render(timestamp) {
+    const canvas = document.getElementById("gfx");
+    renderPassDescriptor.colorAttachments[0].view = context.getCurrentTexture().createView();
+    
+    const commandEncoder = device.createCommandEncoder();
+    const pass = commandEncoder.beginRenderPass(renderPassDescriptor);
+
+    // Bind Groups (Uniforms are shared)
+    // To properly share, we usually create one BindGroup. For brevity, I rely on the pipeline compatibility.
+    // Assuming pipelines share layout index 0.
+
+    // Draw Grid
+    pass.setPipeline(gridPipeline);
+    pass.setBindGroup(0, device.createBindGroup({
+        layout: gridPipeline.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: { buffer: uniformBuffer } }]
+    }));
+    pass.draw(4); // Fullscreen quad
+
+    // Draw Entities
+    let instanceCount = 0;
+    // Count active again or assume from updateBuffers? 
+    // Optimization: updateBuffers returns count.
+    for(let i=0; i<entities.capacity; i++) if(entities.active[i]) instanceCount++;
+
+    if (instanceCount > 0) {
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, device.createBindGroup({
+            layout: pipeline.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: uniformBuffer } }]
+        }));
+        pass.setVertexBuffer(0, instanceBuffer);
+        pass.draw(4, instanceCount);
+    }
+
+    pass.end();
+    device.queue.submit([commandEncoder.finish()]);
+}
+
+function updateUI() {
+    // HUD Stats
+    document.getElementById('fps').innerText = (1000 / (performance.now() - lastTime)).toFixed(0);
+    lastTime = performance.now();
+    let cnt = 0; for(let i=0; i<entities.capacity; i++) if(entities.active[i]) cnt++;
+    document.getElementById('count').innerText = cnt;
+    
+    if (entities.active[playerIdx]) {
+        document.getElementById('mass-disp').innerText = Math.floor(entities.data[playerIdx*4+1]);
+    } else {
+        document.getElementById('mass-disp').innerText = "DEAD (F5 to Restart)";
+    }
+
+    // Minimap (Canvas 2D fallback for UI overlay)
+    const mm = document.getElementById('minimap');
+    const ctx = mm.getContext('2d');
+    mm.width = 150; mm.height = 150;
+    ctx.clearRect(0,0,150,150);
+    
+    // Draw dots
+    const scale = 150 / CONFIG.MAP_SIZE;
+    const offset = 75; // Center
+    
+    for(let i=0; i<entities.capacity; i+=10) { // Skip some for perf
+        if(entities.active[i] && entities.data[i*4+2] !== CONFIG.TYPE_FOOD) {
+            const x = entities.pos[i*2] * scale + offset;
+            const y = entities.pos[i*2+1] * scale + offset;
+            ctx.fillStyle = i === playerIdx ? '#fff' : '#f00';
+            ctx.fillRect(x,y,2,2);
+        }
+    }
+}
+
+// Start
+init().catch(err => {
+    console.error(err);
+    document.body.innerHTML = "<h1 style='color:white'>WebGPU Initialization Failed. Use Chrome Canary or Enable Flags. Ensure HTTPS.</h1>";
+});
+
+</script>
+</body>
+</html>
